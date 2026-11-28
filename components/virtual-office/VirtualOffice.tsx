@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '../../app/lib/supabase'
 import { useOfficeRealtime } from '../../hooks/useOfficeRealtime'
-import { layoutRects, type NormalizedRect } from '../../lib/office/collision'
-import { normalizePointer, clamp01, type NormalizedPosition } from '../../lib/office/coordinates'
+import { clamp01, type NormalizedPosition } from '../../lib/office/coordinates'
 import { useAvatarMovement } from '../../hooks/useAvatarMovement'
-import type { OfficeDirection } from '../../lib/office-realtime'
+import { officeScene, zoneAt } from '../../lib/office/experience'
+import { OfficeAvatar } from './OfficeAvatar'
+import { OfficeCamera } from './OfficeCamera'
+import { OfficeFloor, OfficeFurniture } from './OfficeFloor'
 
 type Workspace = {
   id: string
@@ -27,14 +29,14 @@ type Office = {
 type RosterEntry = { userId: string; name: string; color: string }
 type OfficeLoadState = {
   workspaceId: string
-  status: 'loading' | 'ready' | 'missing' | 'error'
+  status: 'loading' | 'ready' | 'missing' | 'forbidden' | 'error'
   message?: string
 }
 
-const profileColor = (name: string) => {
-  let hash = 0
-  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
-  return `hsl(${hash % 360} 72% 58%)`
+function profileColor(profileId: string) {
+  let hash = 2166136261
+  for (const char of profileId) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619)
+  return `hsl(${(hash >>> 0) % 360} 68% 60%)`
 }
 
 function withTimeout<T>(request: PromiseLike<T>, label: string): Promise<T> {
@@ -45,52 +47,6 @@ function withTimeout<T>(request: PromiseLike<T>, label: string): Promise<T> {
 
   return Promise.race([Promise.resolve(request), timedRequest])
     .finally(() => clearTimeout(timeout))
-}
-
-function fallbackLayout(size = 'medium', template = 'default'): NormalizedRect[] {
-  const scale = size === 'small' ? 0.88 : size === 'large' ? 1.08 : 1
-  return [
-    { x: 0.06, y: 0.12, width: 0.23 * scale, height: 0.16, type: 'desk', label: 'Focus desks' },
-    { x: 0.71, y: 0.12, width: 0.23 * scale, height: 0.16, type: 'desk', label: 'Team desks' },
-    { x: 0.39, y: 0.12, width: 0.22, height: 0.13, type: 'meeting', label: template === 'default' ? 'Meeting area' : `${template} room` },
-    { x: 0.08, y: 0.68, width: 0.24, height: 0.13, type: 'lounge', label: 'Lounge' },
-    { x: 0.68, y: 0.68, width: 0.24, height: 0.13, type: 'lounge', label: 'Shared space' },
-  ]
-}
-
-function Avatar({
-  name,
-  color,
-  position,
-  direction,
-  moving,
-  local = false,
-  avatarRef,
-}: {
-  name: string
-  color: string
-  position?: NormalizedPosition
-  direction?: OfficeDirection
-  moving?: boolean
-  avatarRef?: React.Ref<HTMLDivElement>
-  local?: boolean
-}) {
-  return (
-    <div
-      ref={avatarRef}
-      className={`office-avatar ${local ? 'office-avatar-local' : ''} ${moving ? 'office-avatar-moving' : ''}`}
-      style={{
-        ...(position && { left: `${position.x * 100}%`, top: `${position.y * 100}%` }),
-        '--avatar-color': color,
-      } as React.CSSProperties}
-      data-direction={direction}
-    >
-      <div className="office-avatar-name">{name}{local ? ' (you)' : ''}</div>
-      <div className="office-avatar-body">
-        <span className="office-avatar-face" />
-      </div>
-    </div>
-  )
 }
 
 export default function VirtualOffice() {
@@ -116,15 +72,36 @@ export default function VirtualOffice() {
   const [sessionId] = useState(() =>
     typeof crypto !== 'undefined' ? crypto.randomUUID() : '',
   )
-  const mapRef = useRef<HTMLDivElement>(null)
+  const [membersVisible, setMembersVisible] = useState(true)
+  const [activeZoneId, setActiveZoneId] = useState<string>()
+  const [detailsZoneId, setDetailsZoneId] = useState<string>()
+  const currentZoneRef = useRef<string | undefined>(undefined)
   const officeFetchIdRef = useRef('')
 
   const selectedWorkspace = workspaces.find((workspace) => workspace.id === workspaceId) ?? null
-  const obstacles = useMemo(() => {
-    if (!office) return []
-    if (Object.keys(office.map_config).length > 0) return layoutRects(office.map_config)
-    return fallbackLayout(selectedWorkspace?.office_size, selectedWorkspace?.office_template)
-  }, [office, selectedWorkspace])
+  const scene = useMemo(() => office
+    ? officeScene(office.map_config, selectedWorkspace?.office_size, selectedWorkspace?.office_template)
+    : { preset: false, obstacles: [], zones: [] }, [office, selectedWorkspace])
+  const activeZone = scene.zones.find(zone => zone.id === activeZoneId)
+  const onAvatarPosition = useCallback((position: NormalizedPosition) => {
+    const next = zoneAt(position, scene.zones)?.id
+    if (next === currentZoneRef.current) return
+    currentZoneRef.current = next
+    setActiveZoneId(next)
+    setDetailsZoneId(undefined)
+  }, [scene.zones])
+
+  useEffect(() => {
+    if (!activeZone) return
+    function toggleDetails(event: KeyboardEvent) {
+      if (event.key === 'Escape') setDetailsZoneId(undefined)
+      if (event.key.toLowerCase() !== 'e' || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey ||
+        (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest('input, textarea, select')))) return
+      setDetailsZoneId(previous => previous === activeZoneId ? undefined : activeZoneId)
+    }
+    window.addEventListener('keydown', toggleDetails)
+    return () => window.removeEventListener('keydown', toggleDetails)
+  }, [activeZone, activeZoneId])
 
   const officeId = office?.id
   const realtimeContext = useMemo(() => {
@@ -141,7 +118,7 @@ export default function VirtualOffice() {
   const { status: realtimeStatus, remoteAvatars, sendMovement } =
     useOfficeRealtime(realtimeContext)
 
-  const { avatarRef, setPosition, moveTo } = useAvatarMovement(officeId, obstacles, sendMovement)
+  const { avatarRef, setPosition, moveTo, getPosition } = useAvatarMovement(officeId, scene.obstacles, sendMovement, onAvatarPosition)
 
   const loadWorkspaceContext = useCallback(async (profileId: string, preferredWorkspaceId = '') => {
     setWorkspaceError('')
@@ -275,7 +252,9 @@ export default function VirtualOffice() {
         if (disposed) return
         if (error) {
           setOffice(null)
-          setOfficeLoad({ workspaceId, status: 'error', message: error.message })
+          setOfficeLoad(error.code === '42501'
+            ? { workspaceId, status: 'forbidden', message: 'Your account does not have access to this office.' }
+            : { workspaceId, status: 'error', message: error.message })
           return
         }
         if (!data) {
@@ -326,7 +305,7 @@ export default function VirtualOffice() {
           return {
             userId: row.user_id as string,
             name,
-            color: profileColor(name),
+            color: profileColor(row.user_id as string),
           }
         })
         setRoster(entries)
@@ -373,14 +352,6 @@ export default function VirtualOffice() {
       window.removeEventListener('focus', handleFocus)
     }
   }, [office])
-
-  const handleMapClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!mapRef.current) return
-    const target = event.target as HTMLElement
-    if (target.closest('button')) return
-    const position = normalizePointer(event.clientX, event.clientY, mapRef.current.getBoundingClientRect())
-    moveTo(position)
-  }
 
   const login = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -439,7 +410,11 @@ export default function VirtualOffice() {
   }
 
   const localName = profile?.display_name || profile?.name || 'Workspace member'
-  const localColor = profileColor(localName)
+  const localColor = profileColor(profile?.id ?? localName)
+  const nearby = Object.values(remoteAvatars)
+  const onlineCount = nearby.length + (realtimeStatus === 'connected' ? 1 : 0)
+  const connectionLabel = realtimeStatus === 'connected' ? 'Live' : !office ? 'Waiting for office' :
+    realtimeStatus === 'connecting' ? 'Connecting to Realtime' : realtimeStatus === 'error' ? 'Connection interrupted' : 'Offline'
 
   return (
     <main className="office-shell">
@@ -447,12 +422,14 @@ export default function VirtualOffice() {
         <div className="office-brand"><span>VW</span><div><strong>Virtual</strong><small>Workspace</small></div></div>
         <div className="office-user">
           <span className="office-user-dot" style={{ background: localColor }} />
-          <div><strong>{localName}</strong><small>Online</small></div>
+          <div><strong>{localName}</strong><small>{realtimeStatus === 'connected' ? 'In the office' : 'Signed in'}</small></div>
         </div>
         <nav className="office-workspaces" aria-label="Workspaces">
           {workspaces.map((workspace) => (
             <button
               key={workspace.id}
+              aria-label={workspace.name}
+              aria-current={workspace.id === workspaceId ? 'true' : undefined}
               className={workspace.id === workspaceId ? 'active' : ''}
               onClick={() => {
                 if (workspace.id === workspaceId) return
@@ -466,7 +443,6 @@ export default function VirtualOffice() {
             </button>
           ))}
         </nav>
-        <button className="office-signout" onClick={logout}>Sign out</button>
       </aside>
 
       <section className="office-main">
@@ -475,13 +451,12 @@ export default function VirtualOffice() {
             <p className="office-eyebrow">Office</p>
             <h1>{selectedWorkspace?.name ?? 'Workspace'}</h1>
           </div>
-          <div className={`office-status office-status-${realtimeStatus}`}>
-            <span />
-            {realtimeStatus === 'connected' ? 'Live' : !office ? 'Waiting for office' : realtimeStatus}
+          <div className="office-header-meta">
+            <div className={`office-status office-status-${realtimeStatus}`} role="status"><span />{connectionLabel}</div>
+            <div className="office-header-stat"><strong>{onlineCount}</strong> online</div>
+            {office && <div className="office-header-area" aria-live="polite">{activeZone?.name ?? 'Main aisle'}</div>}
+            <button type="button" className="office-exit" onClick={logout}>Exit office</button>
           </div>
-          {office && Object.keys(office.map_config).length === 0 && (
-            <div className="office-fallback-label">Local development layout</div>
-          )}
         </header>
 
         {authError && !profile ? (
@@ -509,10 +484,10 @@ export default function VirtualOffice() {
         ) : !workspaceId ? (
           <div className="office-empty"><h2>Select a workspace to continue</h2></div>
         ) : officeLoad.workspaceId !== workspaceId || officeLoad.status === 'loading' ? (
-          <div className="office-empty"><h2>Loading office...</h2><p>Fetching the office for {selectedWorkspace?.name ?? 'this workspace'}.</p></div>
-        ) : officeLoad.status === 'missing' || officeLoad.status === 'error' ? (
+          <div className="office-empty" role="status"><h2>Loading office...</h2><p>Fetching the office for {selectedWorkspace?.name ?? 'this workspace'}.</p></div>
+        ) : officeLoad.status === 'missing' || officeLoad.status === 'forbidden' || officeLoad.status === 'error' ? (
           <div className="office-empty">
-            <h2>{officeLoad.status === 'missing' ? 'Office unavailable' : 'Could not load office'}</h2>
+            <h2>{officeLoad.status === 'forbidden' ? 'Office access required' : officeLoad.status === 'missing' ? 'Office unavailable' : 'Could not load office'}</h2>
             <p>{officeLoad.message}</p>
             <button
               type="button"
@@ -540,61 +515,42 @@ export default function VirtualOffice() {
             </button>
           </div>
         ) : (
-          <div className="office-content">
-            <div
-              ref={mapRef}
-              className="office-map"
-              onClick={handleMapClick}
-              role="application"
-              aria-label="Virtual office map"
-            >
-              <div className="office-floor-grid" />
-              {obstacles.map((rect, index) => (
-                <div
-                  key={`${rect.label ?? rect.type ?? 'area'}-${index}`}
-                  className={`office-area office-area-${rect.type ?? 'space'}`}
-                  style={{
-                    left: `${rect.x * 100}%`,
-                    top: `${rect.y * 100}%`,
-                    width: `${rect.width * 100}%`,
-                    height: `${rect.height * 100}%`,
-                  }}
-                >
-                  {rect.label && <span>{rect.label}</span>}
-                </div>
-              ))}
-              <Avatar name={localName} color={localColor} avatarRef={avatarRef} local />
-              {Object.values(remoteAvatars).map((avatar) => (
-                <Avatar
-                  key={avatar.sessionId}
-                  name={avatar.name}
-                  color={avatar.color}
-                  position={{ x: avatar.x, y: avatar.y }}
-                  direction={avatar.direction}
-                  moving={avatar.moving}
-                />
-              ))}
-              <div className="office-map-hint">WASD / Arrow keys · Click to move</div>
+          <div className={`office-content ${membersVisible ? '' : 'office-content-expanded'}`}>
+            <div className="office-room">
+              <OfficeCamera key={office.id} moveTo={moveTo} getPosition={getPosition} zone={activeZone}
+                membersVisible={membersVisible} toggleMembers={() => setMembersVisible(visible => !visible)}>
+                <OfficeFloor scene={scene} />
+                <OfficeFurniture obstacles={scene.obstacles} />
+                <OfficeAvatar name={localName} color={localColor} avatarRef={avatarRef} />
+                {nearby.map(avatar => (
+                  <OfficeAvatar key={avatar.sessionId} name={avatar.name} color={profileColor(avatar.userId)}
+                    x={avatar.x} y={avatar.y} direction={avatar.direction} moving={avatar.moving} />
+                ))}
+              </OfficeCamera>
+              {activeZone && <section className="office-area-card" aria-label="Current area">
+                <div><strong>{activeZone.name}</strong>
+                {detailsZoneId === activeZone.id && <p>{activeZone.description}</p>}</div>
+                <button type="button" aria-expanded={detailsZoneId === activeZone.id}
+                  onClick={() => setDetailsZoneId(previous => previous === activeZone.id ? undefined : activeZone.id)}>
+                  {detailsZoneId === activeZone.id ? 'Hide details' : 'Area details'}
+                </button>
+              </section>}
             </div>
-
-            <aside className="office-roster">
-              <div className="office-roster-heading">
-                <h2>Online</h2>
-                <span>{Object.keys(remoteAvatars).length + (realtimeStatus === 'connected' ? 1 : 0)}</span>
-              </div>
+            {membersVisible && <aside className="office-roster" aria-label="Office members">
+              <div className="office-roster-heading"><h2>Members</h2><span>{onlineCount}</span></div>
               {roster.map((member) => {
                 const present = member.userId === profile?.id
                   ? realtimeStatus === 'connected'
-                  : Object.values(remoteAvatars).some((avatar) => avatar.userId === member.userId)
+                  : nearby.some((avatar) => avatar.userId === member.userId)
                 return (
-                  <div className="office-member" key={member.userId}>
+                  <div className="office-member" key={member.userId} data-present={present}>
                     <span style={{ background: member.color }}>{member.name.slice(0, 1).toUpperCase()}</span>
-                    <div><strong>{member.name}</strong><small>{present ? 'In the office' : 'Away'}</small></div>
+                    <div><strong>{member.name}</strong><small>{member.userId === profile?.id ? 'You · ' : ''}{present ? 'In the office' : 'Away'}</small></div>
                   </div>
                 )
               })}
               {rosterError && <p className="office-roster-error">Member list unavailable: {rosterError}</p>}
-            </aside>
+            </aside>}
           </div>
         )}
       </section>

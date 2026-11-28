@@ -20,25 +20,29 @@ export function useAvatarMovement(
   officeId: string | undefined,
   obstacles: NormalizedRect[],
   sendMovement: SendMovement,
+  onPosition: (position: NormalizedPosition) => void,
   speed = DEFAULT_AVATAR_SPEED,
 ) {
   const position = useRef<NormalizedPosition>({ x: 0.5, y: 0.78 })
   const direction = useRef<OfficeDirection>('down')
   const avatar = useRef<HTMLDivElement | null>(null)
-  const options = useRef({ obstacles, sendMovement, speed })
+  const options = useRef({ obstacles, sendMovement, speed, onPosition })
   const click = useRef<((target: NormalizedPosition) => void) | null>(null)
 
   useLayoutEffect(() => {
-    options.current = { obstacles, sendMovement, speed }
-  }, [obstacles, sendMovement, speed])
+    options.current = { obstacles, sendMovement, speed, onPosition }
+    onPosition(position.current)
+  }, [obstacles, sendMovement, speed, onPosition])
 
   const setPosition = useCallback((next: NormalizedPosition) => {
     position.current = next
+    options.current.onPosition(next)
     const element = avatar.current
     if (!element) return
     element.style.left = `${next.x * 100}%`
     element.style.top = `${next.y * 100}%`
     element.dataset.direction = direction.current
+    element.style.zIndex = String(10 + Math.round(next.y * 1000))
   }, [])
 
   const avatarRef = useCallback((element: HTMLDivElement | null) => {
@@ -166,5 +170,6 @@ export function useAvatarMovement(
   }, [officeId, setPosition])
 
   const moveTo = useCallback((target: NormalizedPosition) => click.current?.(target), [])
-  return { avatarRef, setPosition, moveTo }
+  const getPosition = useCallback(() => position.current, [])
+  return { avatarRef, setPosition, moveTo, getPosition }
 }
