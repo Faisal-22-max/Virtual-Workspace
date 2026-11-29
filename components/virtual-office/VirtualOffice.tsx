@@ -2,7 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '../../app/lib/supabase'
-import { useOfficeRealtime } from '../../hooks/useOfficeRealtime'
+import {
+  useOfficeRealtime,
+  type OfficeRealtimeIdentity,
+  type OfficeRosterEntry,
+  type OfficeRow,
+} from '../../hooks/useOfficeRealtime'
 import { layoutRects, type NormalizedRect } from '../../lib/office/collision'
 import { normalizePointer, clamp01, type NormalizedPosition } from '../../lib/office/coordinates'
 import { useAvatarMovement } from '../../hooks/useAvatarMovement'
@@ -16,15 +21,9 @@ type Workspace = {
   office_template?: string
 }
 
-type Office = {
-  id: string
-  workspace_id: string
-  map_config: Record<string, unknown>
-  map_version: number
-  updated_at: string
-}
+type Account = { authId: string; sessionId: string }
+type WorkspaceSelection = { workspaceId: string; officeId?: string }
 
-type RosterEntry = { userId: string; name: string; color: string }
 type OfficeLoadState = {
   workspaceId: string
   status: 'loading' | 'ready' | 'missing' | 'error'
@@ -96,11 +95,11 @@ function Avatar({
 export default function VirtualOffice() {
   const [loading, setLoading] = useState(true)
   const [authError, setAuthError] = useState('')
-  const [session, setSession] = useState<Awaited<ReturnType<typeof supabase.auth.getSession>>['data']['session'] | null>(null)
+  const [account, setAccount] = useState<Account | null>(null)
   const [profile, setProfile] = useState<{ id: string; display_name: string | null; name: string | null } | null>(null)
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [workspaceId, setWorkspaceId] = useState('')
-  const [office, setOffice] = useState<Office | null>(null)
+  const [office, setOffice] = useState<OfficeRow | null>(null)
   const [officeLoad, setOfficeLoad] = useState<OfficeLoadState>({
     workspaceId: '',
     status: 'loading',
@@ -108,42 +107,74 @@ export default function VirtualOffice() {
   const [officeRetry, setOfficeRetry] = useState(0)
   const [workspaceError, setWorkspaceError] = useState('')
   const [workspaceRetrying, setWorkspaceRetrying] = useState(false)
-  const [rosterError, setRosterError] = useState('')
-  const [roster, setRoster] = useState<RosterEntry[]>([])
+  const [roster, setRoster] = useState<OfficeRosterEntry[]>([])
+  const [accessNotice, setAccessNotice] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
-  const [sessionId] = useState(() =>
-    typeof crypto !== 'undefined' ? crypto.randomUUID() : '',
-  )
+  const accountRef = useRef<Account | null | undefined>(undefined)
+  const selectionRef = useRef<WorkspaceSelection>({ workspaceId: '' })
+  const workspaceRequestRef = useRef(0)
   const mapRef = useRef<HTMLDivElement>(null)
-  const officeFetchIdRef = useRef('')
 
   const selectedWorkspace = workspaces.find((workspace) => workspace.id === workspaceId) ?? null
+  const activeOffice = office?.workspace_id === workspaceId ? office : null
   const obstacles = useMemo(() => {
-    if (!office) return []
-    if (Object.keys(office.map_config).length > 0) return layoutRects(office.map_config)
+    if (!activeOffice) return []
+    if (Object.keys(activeOffice.map_config).length > 0) return layoutRects(activeOffice.map_config)
     return fallbackLayout(selectedWorkspace?.office_size, selectedWorkspace?.office_template)
-  }, [office, selectedWorkspace])
+  }, [activeOffice, selectedWorkspace])
 
-  const officeId = office?.id
+  const selectWorkspace = useCallback((id: string) => {
+    selectionRef.current = { workspaceId: id }
+    setWorkspaceId(id)
+    setOffice(null)
+    setRoster([])
+    setAccessNotice('')
+    setOfficeLoad({ workspaceId: id, status: id ? 'loading' : 'missing' })
+    setOfficeRetry((retry) => retry + 1)
+  }, [])
+
+  const isCurrentOffice = useCallback((identity: OfficeRealtimeIdentity) =>
+    accountRef.current?.sessionId === identity.sessionId &&
+    selectionRef.current.workspaceId === identity.workspaceId &&
+    selectionRef.current.officeId === identity.officeId, [])
+
+  const onOffice = useCallback((row: OfficeRow, identity: OfficeRealtimeIdentity) => {
+    if (!isCurrentOffice(identity) || row.id !== identity.officeId || row.workspace_id !== identity.workspaceId) return
+    setOffice((current) => current?.id === row.id && current.workspace_id === row.workspace_id &&
+      current.map_version < row.map_version ? row : current)
+  }, [isCurrentOffice])
+
+  const onRoster = useCallback((entries: OfficeRosterEntry[], identity: OfficeRealtimeIdentity) => {
+    if (isCurrentOffice(identity)) setRoster(entries)
+  }, [isCurrentOffice])
+
+  const onUnavailable = useCallback((identity: OfficeRealtimeIdentity) => {
+    if (!isCurrentOffice(identity)) return
+    selectWorkspace('')
+    setAccessNotice('This office is no longer available. Select a workspace to continue.')
+  }, [isCurrentOffice, selectWorkspace])
+
   const realtimeContext = useMemo(() => {
-    if (!workspaceId || !officeId || !profile || !sessionId) return null
+    if (!activeOffice || !profile || !account) return null
     return {
-      workspaceId,
-      officeId,
+      workspaceId: activeOffice.workspace_id,
+      officeId: activeOffice.id,
+      mapVersion: activeOffice.map_version,
       userId: profile.id,
-      sessionId,
-      roster,
+      sessionId: account.sessionId,
     }
-  }, [workspaceId, officeId, profile, sessionId, roster])
+  }, [activeOffice, profile, account])
 
-  const { status: realtimeStatus, remoteAvatars, sendMovement } =
-    useOfficeRealtime(realtimeContext)
+  const { status: realtimeStatus, remoteAvatars, sendMovement, refreshOffice } =
+    useOfficeRealtime(realtimeContext, { onOffice, onRoster, onUnavailable })
 
-  const { avatarRef, setPosition, moveTo } = useAvatarMovement(officeId, obstacles, sendMovement)
+  const { avatarRef, setPosition, moveTo } = useAvatarMovement(activeOffice?.id, obstacles, sendMovement)
 
-  const loadWorkspaceContext = useCallback(async (profileId: string, preferredWorkspaceId = '') => {
+  const loadWorkspaceContext = useCallback(async (owner: Account, profileId: string) => {
+    const request = ++workspaceRequestRef.current
+    const current = () => accountRef.current === owner && workspaceRequestRef.current === request
     setWorkspaceError('')
     try {
       const { data: membershipData, error: membershipError } = await withTimeout(supabase
@@ -151,135 +182,129 @@ export default function VirtualOffice() {
         .select('workspace_id, role, status, workspaces(id, name, slug, office_size, office_template)')
         .eq('user_id', profileId)
         .eq('status', 'active'), 'Workspace membership lookup')
-
+      if (!current()) return
       if (membershipError) throw new Error(membershipError.message)
 
       const nextWorkspaces = (membershipData ?? [])
-        .map((row) => {
-          const workspace = Array.isArray(row.workspaces) ? row.workspaces[0] : row.workspaces
-          return workspace as Workspace | null
-        })
-        .filter((workspace): workspace is Workspace => !!workspace)
+        .map((row) => Array.isArray(row.workspaces) ? row.workspaces[0] : row.workspaces)
+        .filter((workspace) => workspace != null)
 
       if ((membershipData?.length ?? 0) > 0 && nextWorkspaces.length === 0) {
-        setWorkspaces([])
-        setWorkspaceId('')
-        setOffice(null)
-        setWorkspaceError(
-          'Active membership rows were returned, but workspace details were unavailable. Check workspace read access and the membership-to-workspace relationship.',
-        )
-        return
+        throw new Error('Active membership rows were returned, but workspace details were unavailable.')
       }
 
-      const nextWorkspaceId = nextWorkspaces.some((workspace) => workspace.id === preferredWorkspaceId)
-        ? preferredWorkspaceId
-        : nextWorkspaces[0]?.id ?? ''
-
+      const selected = selectionRef.current.workspaceId
       setWorkspaces(nextWorkspaces)
-      setWorkspaceId(nextWorkspaceId)
-      setOffice(null)
-      setRoster([])
-      setRosterError('')
-      setOfficeLoad(nextWorkspaceId
-        ? { workspaceId: nextWorkspaceId, status: 'loading' }
-        : { workspaceId: '', status: 'missing', message: 'No active workspace membership was found for this account.' })
+      if (!nextWorkspaces.some((workspace) => workspace.id === selected)) {
+        selectWorkspace(nextWorkspaces[0]?.id ?? '')
+      }
     } catch (error) {
+      if (!current()) return
       setWorkspaces([])
-      setWorkspaceId('')
-      setOffice(null)
-      setRoster([])
+      selectWorkspace('')
       setWorkspaceError(error instanceof Error ? error.message : 'Unable to load workspace memberships.')
     }
-  }, [])
+  }, [selectWorkspace])
 
   useEffect(() => {
     let mounted = true
+    let receivedAuthEvent = false
+
+    const applyAccount = (authId: string | null) => {
+      const previous = accountRef.current
+      if (previous !== undefined && (previous?.authId ?? null) === authId) return
+      const next = authId ? { authId, sessionId: crypto.randomUUID() } : null
+      accountRef.current = next
+      workspaceRequestRef.current += 1
+      setAccount(next)
+      setLoading(!!next)
+      setAuthError('')
+      setPassword('')
+      setProfile(null)
+      setWorkspaces([])
+      setWorkspaceError('')
+      setWorkspaceRetrying(false)
+      selectWorkspace('')
+    }
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return
+      receivedAuthEvent = true
+      applyAccount(session?.user.id ?? null)
+    })
+
     void withTimeout(supabase.auth.getSession(), 'Authentication session lookup')
-      .then(({ data }) => {
-        if (!mounted) return
-        setSession(data.session)
-        if (!data.session) setLoading(false)
+      .then(({ data, error }) => {
+        if (!mounted || receivedAuthEvent) return
+        if (error) throw error
+        applyAccount(data.session?.user.id ?? null)
       })
       .catch((error: unknown) => {
-        if (!mounted) return
+        if (!mounted || receivedAuthEvent) return
         setAuthError(error instanceof Error ? error.message : 'Unable to load the authentication session.')
         setLoading(false)
       })
-
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!mounted) return
-      setLoading(true)
-      setAuthError('')
-      setSession(nextSession)
-      setProfile(null)
-      setWorkspaces([])
-      setWorkspaceId('')
-      setOffice(null)
-      setOfficeLoad({ workspaceId: '', status: 'loading' })
-      setWorkspaceError('')
-      setRoster([])
-      setRosterError('')
-      if (!nextSession) setLoading(false)
-    })
 
     return () => {
       mounted = false
       authListener.subscription.unsubscribe()
     }
-  }, [])
+  }, [selectWorkspace])
 
   useEffect(() => {
-    if (!session) return
+    if (!account) return
     let disposed = false
-    void withTimeout(supabase.auth.getUser(), 'Authenticated user lookup').then(async ({ data: userData, error: userError }) => {
-      if (disposed) return
-      if (userError || !userData.user) {
-        setAuthError(userError?.message ?? 'Unable to verify the current user.')
-        setLoading(false)
-        return
-      }
-      const { data: profileData, error: profileError } = await withTimeout(supabase
-        .from('users')
-        .select('id, display_name, name')
-        .eq('auth_id', userData.user.id)
-        .maybeSingle(), 'Profile lookup')
-      if (disposed) return
-      if (profileError || !profileData) {
-        setAuthError(profileError?.message ?? 'No user profile is available.')
-        setLoading(false)
-        return
-      }
-      setProfile(profileData)
-      await loadWorkspaceContext(profileData.id)
-      setLoading(false)
-    }).catch((error: unknown) => {
-      if (disposed) return
-      setAuthError(error instanceof Error ? error.message : 'Unable to load your account.')
-      setLoading(false)
-    })
-    return () => { disposed = true }
-  }, [session, loadWorkspaceContext])
+    const current = () => !disposed && accountRef.current === account
 
-  useEffect(() => {
-    if (!workspaceId || !profile) {
-      return
+    const loadAccount = async () => {
+      try {
+        const { data: userData, error: userError } = await withTimeout(supabase.auth.getUser(), 'Authenticated user lookup')
+        if (!current()) return
+        if (userError || userData.user?.id !== account.authId) {
+          throw new Error(userError?.message ?? 'Unable to verify the current user.')
+        }
+
+        const { data: profileData, error: profileError } = await withTimeout(supabase
+          .from('users')
+          .select('id, display_name, name')
+          .eq('auth_id', account.authId)
+          .maybeSingle(), 'Profile lookup')
+        if (!current()) return
+        if (profileError || !profileData) {
+          throw new Error(profileError?.message ?? 'No user profile is available.')
+        }
+        setProfile(profileData)
+        await loadWorkspaceContext(account, profileData.id)
+      } catch (error) {
+        if (current()) setAuthError(error instanceof Error ? error.message : 'Unable to load your account.')
+      } finally {
+        if (current()) setLoading(false)
+      }
     }
-    let disposed = false
+
+    void loadAccount()
+    return () => { disposed = true }
+  }, [account, loadWorkspaceContext])
+
+  useEffect(() => {
+    if (!account || !workspaceId || !profile) return
+    const selection = selectionRef.current
+    if (selection.workspaceId !== workspaceId || accountRef.current !== account) return
+    const controller = new AbortController()
+    const current = () => !controller.signal.aborted &&
+      accountRef.current === account && selectionRef.current === selection
+
     const fetchOffice = async () => {
       try {
         const { data, error } = await withTimeout(supabase
           .from('offices')
           .select('id, workspace_id, map_config, map_version, updated_at')
           .eq('workspace_id', workspaceId)
+          .abortSignal(controller.signal)
           .maybeSingle(), 'Office lookup')
-        if (disposed) return
-        if (error) {
-          setOffice(null)
-          setOfficeLoad({ workspaceId, status: 'error', message: error.message })
-          return
-        }
-        if (!data) {
-          setOffice(null)
+        if (!current()) return
+        if (error) throw new Error(error.message)
+        if (!data || data.workspace_id !== workspaceId) {
           setOfficeLoad({
             workspaceId,
             status: 'missing',
@@ -288,21 +313,17 @@ export default function VirtualOffice() {
           return
         }
 
-        const nextOffice = data as Office
-        setOffice(nextOffice)
+        const row = data as OfficeRow
+        selection.officeId = row.id
+        const spawn = row.map_config.spawn as Record<string, unknown> | undefined
+        setPosition({
+          x: typeof spawn?.x === 'number' ? clamp01(spawn.x) : 0.5,
+          y: typeof spawn?.y === 'number' ? clamp01(spawn.y) : 0.78,
+        })
+        setOffice(row)
         setOfficeLoad({ workspaceId, status: 'ready' })
-        if (officeFetchIdRef.current !== nextOffice.id) {
-          officeFetchIdRef.current = nextOffice.id
-          const spawn = nextOffice.map_config.spawn as Record<string, unknown> | undefined
-          const next = {
-            x: typeof spawn?.x === 'number' ? clamp01(spawn.x) : 0.5,
-            y: typeof spawn?.y === 'number' ? clamp01(spawn.y) : 0.78,
-          }
-          setPosition(next)
-        }
       } catch (error) {
-        if (disposed) return
-        setOffice(null)
+        if (!current()) return
         setOfficeLoad({
           workspaceId,
           status: 'error',
@@ -311,68 +332,14 @@ export default function VirtualOffice() {
       }
     }
 
-    const fetchRoster = async () => {
-      try {
-        const { data, error } = await withTimeout(supabase
-          .from('workspace_members')
-          .select('user_id, profile:users!workspace_members_user_id_fkey(id, display_name, name)')
-          .eq('workspace_id', workspaceId)
-          .eq('status', 'active'), 'Member directory lookup')
-        if (disposed) return
-        if (error) throw new Error(error.message)
-        const entries = (data ?? []).map((row) => {
-          const profileRow = Array.isArray(row.profile) ? row.profile[0] : row.profile
-          const name = profileRow?.display_name || profileRow?.name || 'Workspace member'
-          return {
-            userId: row.user_id as string,
-            name,
-            color: profileColor(name),
-          }
-        })
-        setRoster(entries)
-        setRosterError('')
-      } catch (error) {
-        if (disposed) return
-        setRoster([])
-        setRosterError(error instanceof Error ? error.message : 'Unable to load the member directory.')
-      }
-    }
-
     void fetchOffice()
-    void fetchRoster()
-
-    return () => { disposed = true }
-  }, [workspaceId, profile, officeRetry, setPosition])
+    return () => controller.abort()
+  }, [account, workspaceId, profile, officeRetry, setPosition])
 
   useEffect(() => {
-    const handleLayoutHint = async (event: Event) => {
-      const hint = (event as CustomEvent<{ officeId: string; mapVersion: number }>).detail
-      if (!office || hint.officeId !== office.id || hint.mapVersion <= office.map_version) return
-      const { data, error } = await supabase
-        .from('offices')
-        .select('id, workspace_id, map_config, map_version, updated_at')
-        .eq('id', office.id)
-        .maybeSingle()
-      if (!error && data) setOffice(data as Office)
-    }
-    const handleFocus = () => {
-      if (!office) return
-      void supabase
-        .from('offices')
-        .select('id, workspace_id, map_config, map_version, updated_at')
-        .eq('id', office.id)
-        .maybeSingle()
-        .then(({ data, error }) => {
-          if (!error && data) setOffice(data as Office)
-        })
-    }
-    window.addEventListener('office-layout-hint', handleLayoutHint)
-    window.addEventListener('focus', handleFocus)
-    return () => {
-      window.removeEventListener('office-layout-hint', handleLayoutHint)
-      window.removeEventListener('focus', handleFocus)
-    }
-  }, [office])
+    window.addEventListener('focus', refreshOffice)
+    return () => window.removeEventListener('focus', refreshOffice)
+  }, [refreshOffice])
 
   const handleMapClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (!mapRef.current) return
@@ -400,21 +367,24 @@ export default function VirtualOffice() {
   }
 
   const logout = async () => {
+    setAuthError('')
     try {
       const { error } = await withTimeout(supabase.auth.signOut(), 'Sign-out request')
-      if (error) setAuthError(error.message)
+      if (error && accountRef.current === account) setAuthError(error.message)
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : 'Sign-out request failed.')
+      if (accountRef.current === account) {
+        setAuthError(error instanceof Error ? error.message : 'Sign-out request failed.')
+      }
     }
   }
 
   const retryWorkspaceLookup = async () => {
-    if (!profile) return
+    if (!profile || !account) return
     setWorkspaceRetrying(true)
     try {
-      await loadWorkspaceContext(profile.id, workspaceId)
+      await loadWorkspaceContext(account, profile.id)
     } finally {
-      setWorkspaceRetrying(false)
+      if (accountRef.current === account) setWorkspaceRetrying(false)
     }
   }
 
@@ -422,7 +392,7 @@ export default function VirtualOffice() {
     return <main className="office-loading">Loading your account and workspace access...</main>
   }
 
-  if (!session) {
+  if (!account) {
     return (
       <main className="office-auth">
         <form className="office-auth-card" onSubmit={login}>
@@ -456,9 +426,7 @@ export default function VirtualOffice() {
               className={workspace.id === workspaceId ? 'active' : ''}
               onClick={() => {
                 if (workspace.id === workspaceId) return
-                setOffice(null)
-                setOfficeLoad({ workspaceId: workspace.id, status: 'loading' })
-                setWorkspaceId(workspace.id)
+                selectWorkspace(workspace.id)
               }}
             >
               <span>{workspace.name.slice(0, 1).toUpperCase()}</span>
@@ -466,6 +434,7 @@ export default function VirtualOffice() {
             </button>
           ))}
         </nav>
+        {authError && profile && <p className="office-error" role="alert">{authError}</p>}
         <button className="office-signout" onClick={logout}>Sign out</button>
       </aside>
 
@@ -477,9 +446,9 @@ export default function VirtualOffice() {
           </div>
           <div className={`office-status office-status-${realtimeStatus}`}>
             <span />
-            {realtimeStatus === 'connected' ? 'Live' : !office ? 'Waiting for office' : realtimeStatus}
+            {realtimeStatus === 'connected' ? 'Live' : !activeOffice ? 'Waiting for office' : realtimeStatus}
           </div>
-          {office && Object.keys(office.map_config).length === 0 && (
+          {activeOffice && Object.keys(activeOffice.map_config).length === 0 && (
             <div className="office-fallback-label">Local development layout</div>
           )}
         </header>
@@ -507,7 +476,10 @@ export default function VirtualOffice() {
             </button>
           </div>
         ) : !workspaceId ? (
-          <div className="office-empty"><h2>Select a workspace to continue</h2></div>
+          <div className="office-empty">
+            <h2>Select a workspace to continue</h2>
+            {accessNotice && <p role="status">{accessNotice}</p>}
+          </div>
         ) : officeLoad.workspaceId !== workspaceId || officeLoad.status === 'loading' ? (
           <div className="office-empty"><h2>Loading office...</h2><p>Fetching the office for {selectedWorkspace?.name ?? 'this workspace'}.</p></div>
         ) : officeLoad.status === 'missing' || officeLoad.status === 'error' ? (
@@ -516,25 +488,18 @@ export default function VirtualOffice() {
             <p>{officeLoad.message}</p>
             <button
               type="button"
-              onClick={() => {
-                setOffice(null)
-                setOfficeLoad({ workspaceId, status: 'loading' })
-                setOfficeRetry((retry) => retry + 1)
-              }}
+              onClick={() => selectWorkspace(workspaceId)}
             >
               Retry office lookup
             </button>
           </div>
-        ) : !office ? (
+        ) : !activeOffice ? (
           <div className="office-empty">
             <h2>Office state unavailable</h2>
             <p>The office request finished without office data.</p>
             <button
               type="button"
-              onClick={() => {
-                setOfficeLoad({ workspaceId, status: 'loading' })
-                setOfficeRetry((retry) => retry + 1)
-              }}
+              onClick={() => selectWorkspace(workspaceId)}
             >
               Retry office lookup
             </button>
@@ -593,7 +558,6 @@ export default function VirtualOffice() {
                   </div>
                 )
               })}
-              {rosterError && <p className="office-roster-error">Member list unavailable: {rosterError}</p>}
             </aside>
           </div>
         )}
